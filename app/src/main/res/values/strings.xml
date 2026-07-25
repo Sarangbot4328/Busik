@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CJ식자재 주문</string>
+    <string name="exit_confirm">앱을 종료할까요?</string>
+    <string name="yes">종료</string>
+    <string name="no">취소</string>
+    <string name="saved_toast">다운로드 폴더에 저장했습니다: %1$s</string>
+    <string name="save_fail">파일 저장에 실패했습니다.</string>
+    <string name="load_title">불러오는 중…</string>
+</resources>
