@@ -36,6 +36,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
+    /** Pending bytes for "Save As" document picker */
+    private var pendingSaveBytes: ByteArray? = null
+    private var pendingSaveMime: String = "application/octet-stream"
+    private var pendingSaveName: String = "export.bin"
+
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val callback = filePathCallback
@@ -57,6 +62,38 @@ class MainActivity : AppCompatActivity() {
                     null
                 }
             callback.onReceiveValue(uris)
+        }
+
+    private val createDocumentLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val bytes = pendingSaveBytes
+            pendingSaveBytes = null
+            if (result.resultCode != Activity.RESULT_OK || bytes == null) {
+                if (result.resultCode != Activity.RESULT_OK) {
+                    Toast.makeText(this, "저장이 취소되었습니다.", Toast.LENGTH_SHORT).show()
+                }
+                return@registerForActivityResult
+            }
+            val uri = result.data?.data
+            if (uri == null) {
+                Toast.makeText(this, R.string.save_fail, Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            try {
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("output stream null")
+                Toast.makeText(
+                    this,
+                    getString(R.string.saved_toast, pendingSaveName),
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this,
+                    getString(R.string.save_fail) + " " + (e.message ?: ""),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -89,7 +126,6 @@ class MainActivity : AppCompatActivity() {
         settings.setSupportZoom(true)
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-        // localStorage for file:// assets needs this on some devices
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             @Suppress("DEPRECATION")
             settings.allowFileAccessFromFileURLs = true
@@ -126,7 +162,16 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 progressBar.visibility = View.GONE
-                injectAndroidBridgeHelper()
+                // Ensure Android bridge flags are visible to page scripts
+                webView.evaluateJavascript(
+                    """
+                    (function(){
+                      if (!window.AndroidBridge) return;
+                      window.__isAndroidApp = true;
+                    })();
+                    """.trimIndent(),
+                    null
+                )
             }
         }
 
@@ -159,127 +204,37 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                if (newProgress in 1..99) {
-                    progressBar.visibility = View.VISIBLE
-                } else {
-                    progressBar.visibility = View.GONE
-                }
+                progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
             }
         }
-    }
-
-    /**
-     * Patch HTML download paths so Blob downloads go through AndroidBridge
-     * (WebView cannot reliably download blob: URLs).
-     */
-    private fun injectAndroidBridgeHelper() {
-        val js = """
-            (function(){
-              if (window.__cjAndroidPatched || !window.AndroidBridge) return;
-              window.__cjAndroidPatched = true;
-
-              function saveBlob(blob, filename) {
-                var reader = new FileReader();
-                reader.onloadend = function() {
-                  try {
-                    var result = reader.result || '';
-                    var base64 = String(result).split(',')[1] || '';
-                    var mime = blob.type || 'application/octet-stream';
-                    AndroidBridge.saveBase64File(base64, filename, mime);
-                  } catch (e) {
-                    alert('파일 저장 실패: ' + e);
-                  }
-                };
-                reader.readAsDataURL(blob);
-              }
-
-              window.saveBlobViaAndroid = saveBlob;
-
-              // Hook common export helpers if present
-              if (typeof exportCsv === 'function') {
-                var _exportCsv = exportCsv;
-                window.exportCsv = function() {
-                  var name = (document.getElementById('userName') && document.getElementById('userName').value || '').trim();
-                  if (!name) {
-                    if (!confirm('사용자 이름이 비어 있습니다. 그래도 내보내시겠습니까?')) return;
-                  }
-                  if (typeof getSelectedRows !== 'function') { return _exportCsv(); }
-                  var rows = getSelectedRows();
-                  if (!rows.length) {
-                    alert('체크된 품목이 없습니다. 품목을 체크하고 수량을 입력해 주세요.');
-                    return;
-                  }
-                  var note = (document.getElementById('userNote') && document.getElementById('userNote').value || '').trim();
-                  var date = (document.getElementById('orderDate') && document.getElementById('orderDate').value) || new Date().toISOString().slice(0,10);
-                  var total = 0;
-                  function csvCell(v) {
-                    var s = String(v == null ? '' : v);
-                    if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
-                    return s;
-                  }
-                  var lines = [];
-                  lines.push(['사용자','부서/비고','주문일자','품목코드','품목이름','규격/원산지','단위','단가','수량','금액','대분류','중분류','면세/과세','보관'].map(csvCell).join(','));
-                  for (var i = 0; i < rows.length; i++) {
-                    var r = rows[i];
-                    total += r.amount;
-                    lines.push([
-                      name, note, date, r.code, r.name, r.spec, r.unit,
-                      r.price, r.qty, r.amount,
-                      (r.cat || '').replace(/\n/g, ' '),
-                      (r.sub || '').replace(/\n/g, ' '),
-                      r.tax, r.storage
-                    ].map(csvCell).join(','));
-                  }
-                  lines.push(['합계','','','','','','','','', total,'','','',''].map(csvCell).join(','));
-                  var bom = '\uFEFF';
-                  var blob = new Blob([bom + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
-                  var safeName = (name || 'order').replace(/[\\/:*?"<>|]/g, '_');
-                  saveBlob(blob, 'CJ프레시웨이_주문_' + safeName + '_' + date + '.csv');
-                };
-              }
-
-              if (typeof downloadDraftFile === 'function') {
-                window.downloadDraftFile = function(draft) {
-                  draft = draft || (typeof collectDraft === 'function' ? collectDraft() : null);
-                  if (!draft) return;
-                  var name = (draft.userName || '작업').replace(/[\\/:*?"<>|]/g, '_');
-                  var date = draft.orderDate || new Date().toISOString().slice(0, 10);
-                  var blob = new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json;charset=utf-8' });
-                  saveBlob(blob, 'CJ프레시웨이_작업저장_' + name + '_' + date + '.json');
-                };
-              }
-
-              // Generic interception for <a download> blob clicks
-              document.addEventListener('click', function(e) {
-                var a = e.target;
-                while (a && a.tagName !== 'A') a = a.parentElement;
-                if (!a || !a.download) return;
-                var href = a.getAttribute('href') || '';
-                if (href.indexOf('blob:') !== 0) return;
-                e.preventDefault();
-                e.stopPropagation();
-                fetch(href).then(function(res) { return res.blob(); }).then(function(blob) {
-                  saveBlob(blob, a.download || 'download.bin');
-                }).catch(function(err) {
-                  alert('다운로드 실패: ' + err);
-                });
-              }, true);
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
     }
 
     private fun setupBackHandler() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    AlertDialog.Builder(this@MainActivity)
-                        .setMessage(R.string.exit_confirm)
-                        .setPositiveButton(R.string.yes) { _, _ -> finish() }
-                        .setNegativeButton(R.string.no, null)
-                        .show()
+                // close export sheet via JS if open
+                webView.evaluateJavascript(
+                    """
+                    (function(){
+                      var b = document.getElementById('exportBackdrop');
+                      if (b && b.classList.contains('show') && typeof closeExportSheet === 'function') {
+                        closeExportSheet();
+                        return true;
+                      }
+                      return false;
+                    })();
+                    """.trimIndent()
+                ) { result ->
+                    if (result == "true") return@evaluateJavascript
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setMessage(R.string.exit_confirm)
+                            .setPositiveButton(R.string.yes) { _, _ -> finish() }
+                            .setNegativeButton(R.string.no, null)
+                            .show()
+                    }
                 }
             }
         })
@@ -296,14 +251,142 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun decodeBase64(base64Data: String): ByteArray =
+        Base64.decode(base64Data, Base64.DEFAULT)
+
+    private fun safeFileName(filename: String): String =
+        filename.replace(Regex("""[\\/:*?"<>|]"""), "_")
+
+    private fun guessMime(name: String): String = when {
+        name.endsWith(".csv", true) -> "text/csv"
+        name.endsWith(".json", true) -> "application/json"
+        name.endsWith(".png", true) -> "image/png"
+        name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) -> "image/jpeg"
+        name.endsWith(".txt", true) -> "text/plain"
+        else -> "application/octet-stream"
+    }
+
+    private fun writeCacheFile(filename: String, bytes: ByteArray): File {
+        val dir = File(cacheDir, "share").apply { mkdirs() }
+        // clean old share files
+        dir.listFiles()?.forEach { f ->
+            if (System.currentTimeMillis() - f.lastModified() > 24 * 60 * 60 * 1000L) {
+                f.delete()
+            }
+        }
+        val out = File(dir, filename)
+        FileOutputStream(out).use { it.write(bytes) }
+        return out
+    }
+
+    private fun shareFile(filename: String, mime: String, bytes: ByteArray) {
+        val file = writeCacheFile(filename, bytes)
+        val uri = FileProvider.getUriForFile(
+            this,
+            "${packageName}.fileprovider",
+            file
+        )
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, filename)
+            putExtra(Intent.EXTRA_TEXT, "식자재 주문 내역: $filename")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = android.content.ClipData.newUri(contentResolver, filename, uri)
+        }
+        try {
+            startActivity(Intent.createChooser(send, "메신저로 공유"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "공유할 앱을 찾을 수 없습니다.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun saveAsDocument(filename: String, mime: String, bytes: ByteArray) {
+        pendingSaveBytes = bytes
+        pendingSaveMime = mime
+        pendingSaveName = filename
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mime
+            putExtra(Intent.EXTRA_TITLE, filename)
+        }
+        try {
+            createDocumentLauncher.launch(intent)
+        } catch (e: Exception) {
+            pendingSaveBytes = null
+            Toast.makeText(this, "저장 위치 선택 화면을 열 수 없습니다.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun saveToDownloads(filename: String, mime: String, bytes: ByteArray): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val itemUri = resolver.insert(collection, values) ?: return null
+            resolver.openOutputStream(itemUri)?.use { it.write(bytes) } ?: return null
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(itemUri, values, null, null)
+            itemUri
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, filename)
+            FileOutputStream(outFile).use { it.write(bytes) }
+            Uri.fromFile(outFile)
+        }
+    }
+
     inner class WebAppInterface {
+        @JavascriptInterface
+        fun shareBase64File(base64Data: String, filename: String, mimeType: String) {
+            runOnUiThread {
+                try {
+                    val safeName = safeFileName(filename)
+                    val mime = mimeType.ifBlank { guessMime(safeName) }
+                    val bytes = decodeBase64(base64Data)
+                    shareFile(safeName, mime, bytes)
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "공유 실패: ${e.message ?: ""}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun saveBase64FileAs(base64Data: String, filename: String, mimeType: String) {
+            runOnUiThread {
+                try {
+                    val safeName = safeFileName(filename)
+                    val mime = mimeType.ifBlank { guessMime(safeName) }
+                    val bytes = decodeBase64(base64Data)
+                    saveAsDocument(safeName, mime, bytes)
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "저장 실패: ${e.message ?: ""}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+
         @JavascriptInterface
         fun saveBase64File(base64Data: String, filename: String, mimeType: String) {
             runOnUiThread {
                 try {
-                    val bytes = Base64.decode(base64Data, Base64.DEFAULT)
-                    val safeName = filename.replace(Regex("""[\\/:*?"<>|]"""), "_")
+                    val safeName = safeFileName(filename)
                     val mime = mimeType.ifBlank { guessMime(safeName) }
+                    val bytes = decodeBase64(base64Data)
                     val uri = saveToDownloads(safeName, mime, bytes)
                     if (uri != null) {
                         Toast.makeText(
@@ -311,14 +394,9 @@ class MainActivity : AppCompatActivity() {
                             getString(R.string.saved_toast, safeName),
                             Toast.LENGTH_LONG
                         ).show()
-                        // Optionally notify media scanner / open share
-                        tryShareHint(uri, mime, safeName)
                     } else {
-                        Toast.makeText(
-                            this@MainActivity,
-                            R.string.save_fail,
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        Toast.makeText(this@MainActivity, R.string.save_fail, Toast.LENGTH_SHORT)
+                            .show()
                     }
                 } catch (e: Exception) {
                     Toast.makeText(
@@ -335,59 +413,6 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
             }
-        }
-    }
-
-    private fun guessMime(name: String): String = when {
-        name.endsWith(".csv", true) -> "text/csv"
-        name.endsWith(".json", true) -> "application/json"
-        name.endsWith(".txt", true) -> "text/plain"
-        else -> "application/octet-stream"
-    }
-
-    private fun saveToDownloads(filename: String, mime: String, bytes: ByteArray): Uri? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = contentResolver
-            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val itemUri = resolver.insert(collection, values) ?: return null
-            resolver.openOutputStream(itemUri)?.use { it.write(bytes) }
-                ?: return null
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(itemUri, values, null, null)
-            itemUri
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, filename)
-            FileOutputStream(outFile).use { it.write(bytes) }
-            // Also keep a copy in app external files for FileProvider sharing
-            val appCopy = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), filename)
-            appCopy.parentFile?.mkdirs()
-            FileOutputStream(appCopy).use { it.write(bytes) }
-            Uri.fromFile(outFile)
-        }
-    }
-
-    private fun tryShareHint(uri: Uri, mime: String, filename: String) {
-        // No auto-open; user can find file in Downloads.
-        // Keep method for future share sheet if needed.
-        try {
-            if (uri.scheme == "file") {
-                // ensure FileProvider path exists if we later share
-                FileProvider.getUriForFile(
-                    this,
-                    "${packageName}.fileprovider",
-                    File(uri.path ?: return)
-                )
-            }
-        } catch (_: Exception) {
         }
     }
 }
